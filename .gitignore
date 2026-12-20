@@ -1,0 +1,12 @@
+.DS_Store
+*.bak
+*.kicad_prl
+*-backups/
+fp-info-cache
+__pycache__/
+build/
+firmware/build/
+# regenerable / bulk, see NOTICE.md
+hw/sg4.step
+hw/sg4.wrl
+hw/sg4.3dshapes/

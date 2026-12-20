@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "sg4")(type "KiCad")(uri "${KIPRJMOD}/sg4.kicad_sym")(options "")(descr "SG4 project symbols"))
+)

@@ -1,0 +1,1372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SG4 strain gauge logger</title>
+<!--
+  SG4 logger. One file, no network needed. Open it in Chrome or Edge.
+  It talks to the SG4 board with the Web Serial API.
+  Protocol: docs/firmware-interface.md, section "Wire protocol".
+-->
+<style>
+  :root {
+    --accent: #4b5563;
+    --accent-dark: #374151;
+    --bg: #f6f7f8;
+    --card: #ffffff;
+    --line: #e5e7eb;
+    --text: #1f2937;
+    --muted: #6b7280;
+    --warn-bg: #fef3c7;
+    --warn-line: #f59e0b;
+    --bad-bg: #fee2e2;
+    --bad-line: #dc2626;
+    --ok-bg: #ecfdf5;
+    --ok-line: #10b981;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  }
+  header {
+    background: var(--accent); color: #fff; padding: 10px 18px;
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 17px; margin: 0 12px 0 0; font-weight: 600; }
+  header .state { margin-left: auto; font-size: 13px; opacity: 0.95; }
+  main { max-width: 1280px; margin: 0 auto; padding: 14px 18px 40px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+    padding: 12px 14px; margin-bottom: 12px;
+  }
+  .card h2 { font-size: 14px; margin: 0 0 8px; color: var(--accent-dark); font-weight: 600; }
+  button, select, input[type=text], input[type=number] {
+    font: inherit; color: inherit; border: 1px solid #cbd0d6; border-radius: 6px;
+    padding: 5px 9px; background: #fff;
+  }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled, select:disabled, input:disabled { opacity: 0.5; cursor: default; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.primary:hover:not(:disabled) { background: var(--accent-dark); }
+  header button { background: #fff; color: var(--accent-dark); border-color: #fff; }
+  header button.on { background: #d1d5db; }
+  button.rec.on { background: #b91c1c; border-color: #b91c1c; color: #fff; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .row label { color: var(--muted); }
+  .value { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .msg {
+    border-left: 4px solid var(--warn-line); background: var(--warn-bg);
+    padding: 7px 10px; margin-bottom: 6px; border-radius: 4px;
+  }
+  .msg.bad { border-color: var(--bad-line); background: var(--bad-bg); }
+  .msg.info { border-color: var(--accent); background: #eef0f2; }
+  .msg.ok { border-color: var(--ok-line); background: var(--ok-bg); }
+  .msg button { margin-left: 8px; padding: 2px 8px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
+  tr:last-child td { border-bottom: none; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; min-width: 92px; }
+  td input[type=text] { width: 120px; }
+  td input[type=number] { width: 68px; }
+  .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: middle; }
+  .scroll { overflow-x: auto; }
+  #plot { width: 100%; height: 360px; display: block; }
+  .small { font-size: 12.5px; color: var(--muted); }
+  .verdict-ok { color: #047857; font-weight: 600; }
+  .verdict-bad { color: #b91c1c; font-weight: 600; }
+  details summary { cursor: pointer; color: var(--muted); }
+  #log { font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap;
+         max-height: 160px; overflow: auto; background: #f3f4f6; padding: 8px; border-radius: 6px; }
+  ul.plain { margin: 4px 0 0 18px; padding: 0; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>SG4 strain gauge logger</h1>
+  <button id="btnConnect">Connect</button>
+  <button id="btnDemo" title="Try the page with made-up data. No board needed.">Demo mode</button>
+  <span class="state" id="linkState">Not connected</span>
+</header>
+
+<main>
+  <div id="messages"></div>
+
+  <div class="card">
+    <div class="row">
+      <label for="selRate">Sample rate</label>
+      <select id="selRate" disabled>
+        <option value="16384">250 per second</option>
+        <option value="8192">500 per second</option>
+        <option value="4096" selected>1000 per second</option>
+        <option value="2048">2000 per second</option>
+        <option value="1024">4000 per second</option>
+        <option value="512">8000 per second</option>
+      </select>
+      <span class="small" id="rateExact"></span>
+      <span style="flex:1"></span>
+      <button id="btnExc" disabled>Excitation: off</button>
+      <select id="selExc" aria-label="Excitation voltage" disabled>
+        <option value="0">1.20 V</option>
+        <option value="1">2.53 V</option>
+      </select>
+      <span>Bridge voltage: <span class="value" id="excVolt">off</span></span>
+      <span style="flex:1"></span>
+      <button id="btnZeroAll" disabled>Zero all</button>
+      <button id="btnCheck" disabled>Check wiring</button>
+      <button id="btnRecord" class="rec primary" disabled>Record</button>
+      <span class="small" id="recInfo"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Channels</h2>
+    <div class="scroll">
+      <table id="chTable">
+        <thead>
+          <tr>
+            <th></th><th>On</th><th>Name</th><th>Bridge type</th><th>Gauge factor</th>
+            <th>Gauge ohms</th><th>Gain</th><th></th>
+            <th style="text-align:right">Mean (1 s)</th><th style="text-align:right">Peak to peak (1 s)</th><th>Unit</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p class="small" style="margin:8px 0 0">
+      Positive strain means tension in gauge 1. Gauge 1 is the gauge between EX+ and S+.
+      "mV/V only" shows the bridge signal (S+ minus S-) divided by the bridge voltage. It has no sign change.
+      A higher gain gives less noise but a smaller range.
+    </p>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:6px">
+      <h2 style="margin:0">Live plot</h2>
+      <span style="flex:1"></span>
+      <label for="selWindow">Time span</label>
+      <select id="selWindow">
+        <option value="5">5 s</option>
+        <option value="10" selected>10 s</option>
+        <option value="30">30 s</option>
+        <option value="60">60 s</option>
+      </select>
+      <button id="btnPause">Pause plot</button>
+    </div>
+    <canvas id="plot"></canvas>
+  </div>
+
+  <div class="card" id="checkCard" hidden>
+    <h2>Wiring check</h2>
+    <div id="checkText" class="small"></div>
+    <div class="scroll">
+      <table id="checkTable" hidden>
+        <thead><tr><th>Channel</th><th>Expected step (mV/V)</th><th>Measured step (mV/V)</th><th>Difference</th><th>Result</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Help</h2>
+    <ul class="plain">
+      <li>Press Connect. Pick the SG4 port. Then switch the excitation on.</li>
+      <li>Set the bridge type and the gauge ohms for each channel. They must match your wiring.</li>
+      <li>Press Zero with no load on the part. The reading then starts at zero.</li>
+      <li>Press Check wiring. The board connects a 100 kilohm test resistor. The reading must jump by a known amount.</li>
+      <li>Press Record to save all samples to a CSV file. Press Stop to finish the file.</li>
+      <li>Never connect a voltage to the gauge terminals. They are for gauges only.</li>
+    </ul>
+    <details style="margin-top:8px">
+      <summary>Board messages</summary>
+      <div class="row" style="margin:6px 0">
+        <button id="btnClear" disabled>Clear error counters</button>
+        <button id="btnBoot" disabled title="For loading new firmware">Restart board in firmware update mode</button>
+        <span class="small" id="counters"></span>
+      </div>
+      <div id="lastStatus" class="small" style="word-break:break-all;margin-bottom:6px"></div>
+      <div id="log"></div>
+    </details>
+  </div>
+</main>
+
+<script>
+"use strict";
+/* ==== BEGIN SG4 PROTOCOL ====================================================
+ * Pure functions. No page access. The same block is unit-tested with Node
+ * against bytes made by the firmware encoder (firmware/test/gen_vectors.c).
+ * Protocol: docs/firmware-interface.md, "Wire protocol".
+ */
+const SG4 = (() => {
+  const SYNC0 = 0xA5, SYNC1 = 0x5A;
+  const PKT_DATA = 0x01, PKT_TEXT = 0x02;
+  const MAX_PAYLOAD = 1024;
+  const FLAG = { EXC_ON: 0x01, SHUNT_ON: 0x02, EXC_FAULT: 0x04, ADC_FAULT: 0x08, RESTART: 0x10 };
+  const FMOD_HZ = 4093750;          // 131 MHz / 16 / 2
+  const VREF = 1.2;                 // converter reference, volts
+  const FULL_SCALE = 8388608;       // 2^23
+  const MON_DIVIDER = 21;           // excitation = CH4 voltage x 21
+  const SHUNT_OHMS = 100000;
+
+  // CRC-16, CCITT polynomial 0x1021, seed 0xFFFF, MSB first.
+  // The same CRC as in the ADS131M08 (datasheet SBAS950B, section 8.3.12).
+  function crc16(bytes, start, end) {
+    let crc = 0xFFFF;
+    for (let i = start; i < end; i++) {
+      crc ^= bytes[i] << 8;
+      for (let b = 0; b < 8; b++) {
+        crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+      }
+    }
+    return crc;
+  }
+
+  // Decode the payload of a data packet. Returns null if it is malformed.
+  function decodeData(p) {
+    if (p.length < 10) return null;
+    const nsamp = p[8], nch = p[9];
+    if (nsamp === 0 || nch !== 5 || p.length !== 10 + nsamp * nch * 3) return null;
+    const gainsField = p[5] | (p[6] << 8);
+    const gains = [];
+    for (let c = 0; c < nch; c++) gains.push(1 << ((gainsField >> (3 * c)) & 7));
+    const codes = new Int32Array(nsamp * nch);
+    for (let i = 0, o = 10; i < codes.length; i++, o += 3) {
+      // signed 24 bit, low byte first
+      codes[i] = ((p[o] | (p[o + 1] << 8) | (p[o + 2] << 16)) << 8) >> 8;
+    }
+    return {
+      seq: (p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24)) >>> 0,
+      flags: p[4],
+      gains: gains,
+      osr: 128 << (p[7] & 7),
+      nsamp: nsamp,
+      nch: nch,
+      codes: codes
+    };
+  }
+
+  // Stream decoder. Feed it byte chunks in any split.
+  class Decoder {
+    constructor(onData, onText) {
+      this.onData = onData; this.onText = onText;
+      this.buf = new Uint8Array(8192); this.len = 0;
+      this.badCrc = 0; this.skipped = 0; this.malformed = 0;
+      this.text = new TextDecoder();
+    }
+    push(chunk) {
+      if (this.len + chunk.length > this.buf.length) {
+        const bigger = new Uint8Array(Math.max(this.buf.length * 2, this.len + chunk.length));
+        bigger.set(this.buf.subarray(0, this.len));
+        this.buf = bigger;
+      }
+      this.buf.set(chunk, this.len);
+      this.len += chunk.length;
+      const buf = this.buf;
+      let i = 0;
+      for (;;) {
+        while (i + 1 < this.len && !(buf[i] === SYNC0 && buf[i + 1] === SYNC1)) { i++; this.skipped++; }
+        if (this.len - i < 5) break;
+        const type = buf[i + 2];
+        const n = buf[i + 3] | (buf[i + 4] << 8);
+        if (n > MAX_PAYLOAD || (type !== PKT_DATA && type !== PKT_TEXT)) { i++; this.skipped++; continue; }
+        if (this.len - i < n + 7) break;                       // wait for the rest
+        const crc = crc16(buf, i + 2, i + 5 + n);
+        const got = buf[i + 5 + n] | (buf[i + 6 + n] << 8);
+        if (crc !== got) { this.badCrc++; i++; continue; }      // look for the next sync
+        const payload = buf.subarray(i + 5, i + 5 + n);
+        if (type === PKT_DATA) {
+          const d = decodeData(payload);
+          if (d) this.onData(d); else this.malformed++;
+        } else {
+          this.onText(this.text.decode(payload));
+        }
+        i += n + 7;
+      }
+      if (i > 0) { buf.copyWithin(0, i, this.len); this.len -= i; }
+    }
+  }
+
+  // Encoders. The Demo mode uses them to make the same bytes as the board.
+  function encodePacket(type, payload) {
+    const out = new Uint8Array(payload.length + 7);
+    out[0] = SYNC0; out[1] = SYNC1; out[2] = type;
+    out[3] = payload.length & 0xFF; out[4] = payload.length >> 8;
+    out.set(payload, 5);
+    const crc = crc16(out, 2, 5 + payload.length);
+    out[5 + payload.length] = crc & 0xFF; out[6 + payload.length] = crc >> 8;
+    return out;
+  }
+  function encodeText(text) { return encodePacket(PKT_TEXT, new TextEncoder().encode(text)); }
+  function encodeData(seq, flags, gains, osr, codes) {
+    const nch = 5, nsamp = codes.length / nch;
+    const p = new Uint8Array(10 + codes.length * 3);
+    p[0] = seq & 0xFF; p[1] = (seq >>> 8) & 0xFF; p[2] = (seq >>> 16) & 0xFF; p[3] = (seq >>> 24) & 0xFF;
+    p[4] = flags;
+    let g = 0;
+    for (let c = 0; c < nch; c++) g |= (Math.round(Math.log2(gains[c])) & 7) << (3 * c);
+    p[5] = g & 0xFF; p[6] = g >> 8;
+    p[7] = Math.round(Math.log2(osr / 128)) & 7;
+    p[8] = nsamp; p[9] = nch;
+    for (let i = 0, o = 10; i < codes.length; i++, o += 3) {
+      const v = codes[i];
+      p[o] = v & 0xFF; p[o + 1] = (v >> 8) & 0xFF; p[o + 2] = (v >> 16) & 0xFF;
+    }
+    return encodePacket(PKT_DATA, p);
+  }
+
+  // "st key=value key=value ..." -> object. Numbers become numbers.
+  function parseKeyValues(line) {
+    const out = {};
+    for (const part of line.trim().split(/\s+/).slice(1)) {
+      const eq = part.indexOf("=");
+      if (eq < 0) continue;
+      const v = part.slice(eq + 1);
+      out[part.slice(0, eq)] = /^-?\d+$/.test(v) ? parseInt(v, 10) : v;
+    }
+    return out;
+  }
+
+  // Converter code -> volts at the converter input.
+  // ADS131M08 datasheet, Equation 10: 1 LSB = (1.2 V / gain) / 2^23.
+  function codeToVolts(code, gain) { return code * VREF / (gain * FULL_SCALE); }
+  // Excitation monitor (CH4) code -> bridge excitation in volts.
+  function codeToExcitation(code, gain) { return codeToVolts(code, gain) * MON_DIVIDER; }
+
+  /* Strain from the bridge ratio.
+   *   vr = (bridge voltage / excitation voltage) minus the same value at zero.
+   * Source: National Instruments, "SCC-SG Series Strain Gage Modules User
+   * Guide" (371073B), section "Strain Equations". The same equations are in
+   * the NI paper "Measuring Strain with Strain Gages":
+   *   quarter bridge type I : strain = -4 vr / (GF (1 + 2 vr))
+   *   half bridge type II   : strain = -2 vr / GF
+   *   full bridge type I    : strain = -vr / GF
+   * The lead wire term (1 + RL/RG) is left out. Keep the wires short.
+   * With the SG4 wiring (gauge 1 from EX+ to S+) a positive result is
+   * tension in gauge 1: more resistance in gauge 1 pulls S+ down. */
+  function strainFromRatio(type, vr, gf) {
+    switch (type) {
+      case "quarter": return -4 * vr / (gf * (1 + 2 * vr));
+      case "half":    return -2 * vr / gf;
+      case "full":    return -vr / gf;
+      default:        return NaN;
+    }
+  }
+
+  /* Expected change of the bridge ratio when the shunt is switched on.
+   * The shunt Rs is in parallel with the arm from S+ to EX- (resistance Rg).
+   *   S+ / EX = (Rg || Rs) / (Rg + Rg || Rs) = Rs / (Rg + 2 Rs)
+   *   step    = Rs / (Rg + 2 Rs) - 1/2 = -Rg / (4 Rs + 2 Rg)
+   * This is the value "U" in the NI guide named above. The Micro-Measurements
+   * Tech Note TN-514 "Shunt Calibration of Strain Gage Instrumentation"
+   * explains the method. */
+  function shuntStep(gaugeOhms, shuntOhms) {
+    const rs = shuntOhms === undefined ? SHUNT_OHMS : shuntOhms;
+    return -gaugeOhms / (4 * rs + 2 * gaugeOhms);
+  }
+
+  return { FLAG, FMOD_HZ, VREF, FULL_SCALE, MON_DIVIDER, SHUNT_OHMS, PKT_DATA, PKT_TEXT,
+           crc16, decodeData, Decoder, encodePacket, encodeText, encodeData, parseKeyValues,
+           codeToVolts, codeToExcitation, strainFromRatio, shuntStep };
+})();
+
+/* Demo board. It understands the same command lines as the firmware and
+ * answers with the same packets. It models four bridges with the same
+ * circuit as the board, so Zero and Check wiring work in Demo mode. */
+class SG4DemoBoard {
+  constructor(sink, now) {
+    this.sink = sink;                 // function(Uint8Array)
+    this.now = now || (() => performance.now() / 1000);
+    this.osr = 4096; this.gains = [32, 32, 32, 32, 8];
+    this.bridge = ["full", "full", "full", "full"];
+    this.gaugeOhms = [120, 120, 350, 350];
+    this.run = false; this.exc = false; this.excSel = 1; this.aux = false; this.shunt = false;
+    this.fault = "none"; this.shorted = false; this.shortSince = 0;
+    this.seq = 0; this.produced = 0; this.t0 = this.now(); this.simT = 0;
+    this.restart = true; this.dropNext = 0;
+    this.motionT = 0; this.holdUntil = 0;   // the demo part holds still during a wiring check
+    this.offset = [0.00021, -0.00035, 0.00012, 0.0004];     // bridge imbalance, V/V
+    this.rng = 12345;
+  }
+  rand() {                             // small repeatable noise source
+    this.rng = (Math.imul(this.rng, 1664525) + 1013904223) >>> 0;
+    return this.rng / 4294967296 - 0.5;
+  }
+  rate() { return SG4.FMOD_HZ / this.osr; }
+  text(s) { this.sink(SG4.encodeText(s)); }
+  command(line) {
+    const t = line.trim().toLowerCase().split(/\s+/);
+    switch (t[0]) {
+      case "ver": this.text("ver sg4 fw=demo proto=1"); break;
+      case "status": case "?": this.status(); break;
+      case "start": this.run = true; this.restart = true; this.text("ok start"); break;
+      case "stop": this.run = false; this.text("ok stop"); break;
+      case "osr": this.resync(); this.osr = parseInt(t[1], 10); this.restart = true; this.text("ok osr " + t[1]); break;
+      case "gain": this.gains[parseInt(t[1], 10) - 1] = parseInt(t[2], 10); this.restart = true; this.text("ok gain " + t[1] + " " + t[2]); break;
+      case "bridge": this.bridge[parseInt(t[1], 10) - 1] = t[2]; this.text("ok bridge " + t[1] + " " + t[2]); break;
+      case "exc":
+        this.exc = (t[1] === "on");
+        if (this.exc) { this.fault = "none"; this.shortSince = this.simT; }
+        this.text("ok exc " + t[1]); break;
+      case "exc_sel":
+        if (t[1] === "0" || t[1] === "1") {
+          this.excSel = parseInt(t[1], 10);
+          this.text("ok exc_sel " + this.excSel);
+        } else {
+          this.text("err exc_sel takes 0 or 1");
+        }
+        break;
+      case "aux":
+        if (t[1] === "0" || t[1] === "1") {
+          this.aux = (t[1] === "1");
+          this.restart = true;
+          this.text("ok aux " + (this.aux ? 1 : 0));
+        } else {
+          this.text("err aux takes 0 or 1");
+        }
+        break;
+      case "shunt":
+        this.shunt = (t[1] === "on");
+        if (!this.noHold) this.holdUntil = this.simT + 2.5;   // nobody shakes the part during the check
+        this.text("ok shunt " + t[1]); break;
+      case "clear": this.fault = "none"; this.text("ok clear"); break;
+      default: this.text("err unknown command");
+    }
+  }
+  resync() { this.t0 = this.now(); this.produced = 0; }
+  status() {
+    const mhz = Math.round(this.rate() * 1000);
+    const excMv = this.exc ? (this.excSel ? 2497 : 1204) : 0;
+    const auxStr = this.aux ? " aux5=0 aux6=0 aux7=0" : "";
+    this.text("st fw=demo adc=ok id=0x2800 run=" + (this.run ? 1 : 0) + " exc=" + (this.exc ? 1 : 0) +
+      " exc_sel=" + this.excSel + " aux=" + (this.aux ? 1 : 0) +
+      " shunt=" + (this.shunt ? 1 : 0) + " fault=" + this.fault + " osr=" + this.osr + " fmod=" + SG4.FMOD_HZ +
+      " rate_mhz=" + mhz + " meas_mhz=" + mhz + " gain=" + this.gains.slice(0, 4).join(",") +
+      " bridge=" + this.bridge.join(",") + " exc_mv=" + excMv + " seq=" + this.seq +
+      " crc=0 missed=0 overrun=0 usbdrop=0 resets=0 txdrop=0" + auxStr);
+  }
+  // Strain on gauge 1 of each channel, as a fraction (not microstrain).
+  strain(ch, t) {
+    switch (ch) {
+      case 0: return 400e-6 * Math.sin(2 * Math.PI * 0.5 * t);
+      case 1: return 150e-6 * Math.sin(2 * Math.PI * 2.0 * t) + 50e-6 * Math.sin(2 * Math.PI * 25 * t);
+      case 2: return 250e-6 * ((t % 4) < 2 ? 1 : -1) * Math.min(1, ((t % 2) / 0.2));
+      default: return 600e-6 * Math.sin(2 * Math.PI * 0.2 * t);
+    }
+  }
+  // Bridge ratio (S+ minus S-) / EX for one channel. Same circuit as the board.
+  ratio(ch, t) {
+    const x = 2.0 * this.strain(ch, t);              // demo gauges have gauge factor 2.0
+    const r = this.gaugeOhms[ch], type = this.bridge[ch];
+    const upper = r * (1 + x);                        // gauge 1: EX+ to S+
+    let lower = (type === "quarter") ? r : r * (1 - x);   // S+ to EX-
+    if (this.shunt) lower = lower * SG4.SHUNT_OHMS * 1.002 / (lower + SG4.SHUNT_OHMS * 1.002);
+    const sPlus = lower / (upper + lower);
+    const sMinus = (type === "full") ? (1 + x) / 2 : 0.5; // full: EX+ to S- is (1 - x), S- to EX- is (1 + x)
+    return sPlus - sMinus + this.offset[ch];
+  }
+  // Make all samples that are due. Call it from a timer.
+  tick() {
+    const rate = this.rate();
+    let due = Math.floor((this.now() - this.t0) * rate) - this.produced;
+    if (due > rate * 0.5) {            // the tab was asleep: skip, do not burst
+      this.seq = (this.seq + due) >>> 0; this.simT += due / rate;
+      this.produced += due; due = 0; this.restart = true;
+    }
+    while (due > 0) {
+      const n = Math.min(16, due);
+      const codes = new Int32Array(n * 5);
+      for (let i = 0; i < n; i++) {
+        this.simT += 1 / rate;
+        if (this.simT > this.holdUntil) this.motionT += 1 / rate;
+        const t = this.motionT;
+        let vexc = this.exc ? (this.excSel ? 2.497 : 1.204) + 0.0002 * this.rand() : 0;
+        if (this.exc && this.shorted) {
+          vexc = 0.3;
+          if (this.simT - this.shortSince > 0.1) {     // same rule as the firmware
+            this.exc = false; this.shunt = false; this.fault = "exc_short";
+            this.text("ev exc_fault short");
+          }
+        } else { this.shortSince = this.simT; }
+        for (let c = 0; c < 4; c++) {
+          const v = this.ratio(c, t) * vexc + 0.6e-6 * this.rand() * 3.5;   // about 0.6 uV rms noise
+          let code = Math.round(v * this.gains[c] / SG4.VREF * SG4.FULL_SCALE);
+          codes[i * 5 + c] = Math.max(-8388608, Math.min(8388607, code));
+        }
+        codes[i * 5 + 4] = Math.round(vexc / SG4.MON_DIVIDER * this.gains[4] / SG4.VREF * SG4.FULL_SCALE);
+      }
+      if (this.run) {
+        if (this.dropNext > 0) {
+          this.dropNext--;             // test hook: lose this packet on purpose
+        } else {
+          let flags = (this.exc ? SG4.FLAG.EXC_ON : 0) | (this.shunt ? SG4.FLAG.SHUNT_ON : 0) |
+                      (this.fault === "exc_short" ? SG4.FLAG.EXC_FAULT : 0);
+          if (this.restart) { flags |= SG4.FLAG.RESTART; this.restart = false; }
+          this.sink(SG4.encodeData(this.seq, flags, this.gains, this.osr, codes));
+        }
+      }
+      this.seq = (this.seq + n) >>> 0; this.produced += n; due -= n;
+    }
+  }
+}
+/* ==== END SG4 PROTOCOL ==================================================== */
+</script>
+
+<script>
+"use strict";
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const NCH = 4;
+  const COLORS = ["#2563eb", "#d97706", "#059669", "#be185d"];
+  const TYPES = [
+    ["quarter", "Quarter bridge (1 gauge)"],
+    ["half", "Half bridge (2 gauges, opposite strain)"],
+    ["full", "Full bridge (4 gauges)"],
+    ["mvv", "mV/V only (load cell)"]
+  ];
+  const GAINS = [8, 16, 32, 64, 128];
+  const CLIP_CODE = Math.round(0.98 * SG4.FULL_SCALE);   // "near full scale"
+  const BUCKET_S = 0.004;                                // plot resolution: 4 ms
+  const NBUCKET = 32768;                                 // 131 s of plot history
+  const SUB_S = 0.1, NSUB = 10;                          // 1 s statistics = 10 x 100 ms
+
+  /* ---- Settings (kept in the browser) ---- */
+  const defaults = () => ({
+    osr: 4096,
+    window: 10,
+    ch: [0, 1, 2, 3].map((i) => ({ name: "Channel " + (i + 1), on: true, type: "quarter", gf: 2.0, ohms: 120, gain: 32 }))
+  });
+  let cfg = defaults();
+  try {
+    const saved = JSON.parse(localStorage.getItem("sg4-logger-settings") || "null");
+    if (saved && saved.ch && saved.ch.length === NCH) cfg = Object.assign(cfg, saved);
+  } catch (e) { /* use defaults */ }
+  const saveCfg = () => { try { localStorage.setItem("sg4-logger-settings", JSON.stringify(cfg)); } catch (e) { /* ignore */ } };
+
+  /* ---- Run-time state ---- */
+  const state = {
+    link: null,              // { kind: "serial" | "demo", write(line), close() }
+    status: null,            // last status line from the board
+    fmod: SG4.FMOD_HZ,
+    rateOverride: 0,         // measured rate, used only if the nominal rate looks wrong
+    osr: 0, rate: 0,
+    seq0: 0, tBase: 0, lastT: 0, nextSeq: null, haveData: false,
+    flags: 0,
+    lost: 0,                 // sample sets lost on the way, found by the sequence counter
+    tare: [0, 0, 0, 0],      // bridge ratio at zero, V/V
+    paused: false,
+    collector: null,
+    rec: null,
+    checkBusy: false,
+    lastDataWall: 0,
+    notices: {}              // short-lived messages by key
+  };
+
+  /* Plot history: min and max of the shown value in 4 ms buckets. */
+  const plot = [];
+  for (let c = 0; c < NCH; c++) {
+    plot.push({ min: new Float32Array(NBUCKET), max: new Float32Array(NBUCKET), stamp: new Int32Array(NBUCKET).fill(-1) });
+  }
+  const clearPlot = (c) => plot[c].stamp.fill(-1);
+
+  /* Statistics over the last second: ten 100 ms slots per channel. */
+  const newSlot = () => ({ id: -1, n: 0, sum: 0, min: Infinity, max: -Infinity, clip: 0 });
+  const stats = [];
+  for (let c = 0; c < NCH; c++) stats.push(Array.from({ length: NSUB + 1 }, newSlot));
+  const excStats = Array.from({ length: NSUB + 1 }, newSlot);
+  function slotFor(arr, id) {
+    const s = arr[id % (NSUB + 1)];
+    if (s.id !== id) { s.id = id; s.n = 0; s.sum = 0; s.min = Infinity; s.max = -Infinity; s.clip = 0; }
+    return s;
+  }
+  // Sum up the last ten complete slots (the running one is left out).
+  function lastSecond(arr, nowId) {
+    const r = { n: 0, sum: 0, min: Infinity, max: -Infinity, clip: 0 };
+    for (const s of arr) {
+      if (s.id >= nowId - NSUB && s.id < nowId) {
+        r.n += s.n; r.sum += s.sum; r.clip += s.clip;
+        if (s.min < r.min) r.min = s.min;
+        if (s.max > r.max) r.max = s.max;
+      }
+    }
+    return r;
+  }
+  function resetStats() {
+    for (let c = 0; c < NCH; c++) for (const s of stats[c]) s.id = -1;
+    for (const s of excStats) s.id = -1;
+  }
+
+  /* Shown value for one channel: microstrain, or mV/V for "mV/V only". */
+  function shown(c, ratio) {
+    const ch = cfg.ch[c];
+    const vr = ratio - state.tare[c];
+    if (ch.type === "mvv") return vr * 1000;
+    return SG4.strainFromRatio(ch.type, vr, ch.gf) * 1e6;
+  }
+  const unitOf = (c) => (cfg.ch[c].type === "mvv" ? "mV/V" : "µε");
+
+  /* ---- Incoming data ---- */
+  function currentRate(osr) {
+    return state.rateOverride > 0 ? state.rateOverride : state.fmod / osr;
+  }
+
+  function onData(p) {
+    const rate = currentRate(p.osr);
+    if (!state.haveData || p.osr !== state.osr || rate !== state.rate) {
+      // First data, or a new sample rate: start a new time base.
+      state.tBase = state.haveData ? state.lastT + 1 / rate : 0;
+      state.seq0 = p.seq; state.osr = p.osr; state.rate = rate;
+      state.nextSeq = null; state.haveData = true;
+      resetStats();
+      updateRateText();
+    }
+    if (state.nextSeq !== null && p.seq !== state.nextSeq) {
+      const gap = (p.seq - state.nextSeq) >>> 0;
+      if (gap >= 0x80000000) {
+        // The counter went back: the board restarted. Start a new time base.
+        state.tBase = state.lastT + 1 / rate; state.seq0 = p.seq;
+      } else if (!(p.flags & SG4.FLAG.RESTART)) {
+        state.lost += gap;             // samples are missing and nobody planned it
+      }
+    }
+    state.nextSeq = (p.seq + p.nsamp) >>> 0;
+    state.flags = p.flags;
+    state.lastDataWall = performance.now();
+
+    const excOn = (p.flags & SG4.FLAG.EXC_ON) !== 0;
+    const shuntOn = (p.flags & SG4.FLAG.SHUNT_ON) !== 0;
+    const kMon = SG4.VREF * SG4.MON_DIVIDER / (p.gains[4] * SG4.FULL_SCALE);
+    const kCh = [0, 1, 2, 3].map((c) => SG4.VREF / (p.gains[c] * SG4.FULL_SCALE));
+    const codes = p.codes, rec = state.rec, col = state.collector;
+    const ratio = [NaN, NaN, NaN, NaN];
+    const seqBase = (p.seq - state.seq0) >>> 0;
+
+    for (let i = 0; i < p.nsamp; i++) {
+      const o = i * 5;
+      const t = state.tBase + (seqBase + i) / rate;
+      const vexc = codes[o + 4] * kMon;
+      // Ratiometric: bridge voltage divided by the measured excitation voltage.
+      const valid = excOn && vexc > 0.85;
+      const slotId = Math.floor(t / SUB_S);
+      const es = slotFor(excStats, slotId);
+      es.n++; es.sum += vexc;
+      const b = Math.floor(t / BUCKET_S), bi = b & (NBUCKET - 1);
+
+      for (let c = 0; c < NCH; c++) {
+        const code = codes[o + c];
+        const r = valid ? code * kCh[c] / vexc : NaN;
+        ratio[c] = r;
+        const s = slotFor(stats[c], slotId);
+        if (code >= CLIP_CODE || code <= -CLIP_CODE) s.clip++;
+        if (valid) {
+          s.n++; s.sum += r;
+          if (r < s.min) s.min = r;
+          if (r > s.max) s.max = r;
+          const y = shown(c, r), pl = plot[c];
+          if (pl.stamp[bi] !== b) { pl.stamp[bi] = b; pl.min[bi] = y; pl.max[bi] = y; }
+          else { if (y < pl.min[bi]) pl.min[bi] = y; if (y > pl.max[bi]) pl.max[bi] = y; }
+        }
+      }
+
+      if (col) {
+        if (shuntOn !== col.wantShunt) { col.n = 0; col.sum.fill(0); col.clip.fill(0); col.settle = col.settleN; }
+        else if (col.settle > 0) { col.settle--; }
+        else {
+          if (valid) { col.n++; for (let c = 0; c < NCH; c++) col.sum[c] += ratio[c]; }
+          for (let c = 0; c < NCH; c++) { const code = codes[o + c]; if (code >= CLIP_CODE || code <= -CLIP_CODE) col.clip[c]++; }
+          if (col.n >= col.need) { state.collector = null; col.done(); }
+        }
+      }
+
+      if (rec) {
+        if (rec.t0 === null) rec.t0 = t;
+        let line = (t - rec.t0).toFixed(6);
+        for (const c of rec.channels) {
+          const r = ratio[c];
+          if (r === r) line += "," + shown(c, r).toFixed(rec.digits[c]) + "," + (r * 1000).toFixed(6);
+          else line += ",,";
+        }
+        line += "," + vexc.toFixed(4) + "\n";
+        rec.pending.push(line);
+        rec.rows++;
+      }
+      state.lastT = t;
+    }
+  }
+
+  function onText(line) {
+    if (line.startsWith("st ")) {
+      $("lastStatus").textContent = line;       // comes every second: show only the newest
+      const s = SG4.parseKeyValues(line);
+      state.status = s;
+      if (typeof s.fmod === "number" && s.fmod > 0) state.fmod = s.fmod;
+      // Cross-check the sample rate with the rate the board measured.
+      if (s.rate_mhz > 0 && s.meas_mhz > 0 && Math.abs(s.meas_mhz / s.rate_mhz - 1) > 0.002) {
+        state.rateOverride = s.meas_mhz / 1000;
+      } else {
+        state.rateOverride = 0;
+      }
+      updateRateText();
+      render();
+      return;
+    }
+    logLine(line);
+    if (line.startsWith("ev exc_fault")) {
+      if (state.status) { state.status.fault = "exc_short"; state.status.exc = 0; }
+    } else if (line.startsWith("err ")) {
+      notice("err", "The board did not accept a command: " + line.slice(4) + ".", "warn", 6000);
+    }
+    render();
+  }
+
+  const decoder = new SG4.Decoder(onData, onText);
+
+  /* ---- Link: serial port or demo ---- */
+  function send(line) {
+    if (state.link) state.link.write(line);
+  }
+
+  function pushAllSettings() {
+    send("ver");
+    send("stop");
+    send("osr " + cfg.osr);
+    for (let c = 0; c < NCH; c++) {
+      send("gain " + (c + 1) + " " + cfg.ch[c].gain);
+      send("bridge " + (c + 1) + " " + bridgeWord(c));
+    }
+    send("start");
+    send("status");
+  }
+  // What the board must switch: its own half bridge for quarter and half types.
+  // "mV/V only" is a full bridge (a load cell) on the terminals.
+  const bridgeWord = (c) => (cfg.ch[c].type === "mvv" ? "full" : cfg.ch[c].type);
+
+  function linkUp(link) {
+    state.link = link;
+    state.status = null; state.haveData = false; state.nextSeq = null; state.lost = 0;
+    state.rateOverride = 0; state.lastT = 0; state.tBase = 0;
+    decoder.len = 0; decoder.badCrc = 0;
+    for (let c = 0; c < NCH; c++) clearPlot(c);
+    resetStats();
+    pushAllSettings();
+    render();
+  }
+
+  async function linkDown(reason) {
+    const link = state.link;
+    if (!link) return;
+    state.link = null;
+    if (state.rec) await stopRecording();
+    try { await link.close(); } catch (e) { /* already gone */ }
+    state.status = null; state.haveData = false;
+    if (reason) notice("link", reason, "bad", 15000);
+    render();
+  }
+
+  async function connectSerial() {
+    if (!("serial" in navigator)) {
+      notice("noserial", "This browser cannot use serial ports. Use Chrome or Edge on a computer. You can still try Demo mode.", "bad", 15000);
+      return;
+    }
+    let port;
+    try {
+      // 0x2E8A is the USB vendor number of the RP2040 chip on the board.
+      port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x2E8A }] });
+    } catch (e) { return; }               // the user closed the list
+    try {
+      await port.open({ baudRate: 115200, bufferSize: 65536 });
+      // The board switches the excitation off when this signal drops.
+      await port.setSignals({ dataTerminalReady: true, requestToSend: true });
+    } catch (e) {
+      notice("link", "The port did not open. Another program may use it. Close that program and try again.", "bad", 15000);
+      return;
+    }
+    const writer = port.writable.getWriter();
+    const reader = port.readable.getReader();
+    const enc = new TextEncoder();
+    let closed = false;
+    const link = {
+      kind: "serial",
+      write(line) { writer.write(enc.encode(line + "\n")).catch(() => {}); },
+      async close() {
+        closed = true;
+        try { await writer.write(enc.encode("stop\nshunt off\nexc off\n")); } catch (e) { /* ignore */ }
+        try { await reader.cancel(); } catch (e) { /* ignore */ }
+        try { writer.releaseLock(); } catch (e) { /* ignore */ }
+        try { await port.close(); } catch (e) { /* ignore */ }
+      }
+    };
+    linkUp(link);
+    (async () => {
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) decoder.push(value);
+        }
+      } catch (e) { /* cable pulled */ }
+      try { reader.releaseLock(); } catch (e) { /* ignore */ }
+      if (!closed && state.link === link) linkDown("The board is gone. Check the USB cable. Then press Connect.");
+    })();
+  }
+
+  let demoBoard = null;
+  function startDemo() {
+    const board = new SG4DemoBoard((bytes) => decoder.push(bytes));
+    demoBoard = board;
+    const syncOhms = () => { for (let c = 0; c < NCH; c++) board.gaugeOhms[c] = cfg.ch[c].ohms; };
+    const timer = setInterval(() => { syncOhms(); board.tick(); }, 30);
+    linkUp({
+      kind: "demo",
+      write(line) { board.command(line); },
+      async close() { clearInterval(timer); demoBoard = null; }
+    });
+    // In Demo mode the excitation goes on at once, so there is something to see.
+    send("exc on");
+    send("status");
+  }
+
+  /* ---- Messages ---- */
+  function notice(key, text, level, ms) {
+    state.notices[key] = { text, level: level || "warn", until: performance.now() + (ms || 8000) };
+    render();
+  }
+
+  function buildMessages() {
+    const out = [];
+    const st = state.status;
+    const now = performance.now();
+    for (const k of Object.keys(state.notices)) {
+      const n = state.notices[k];
+      if (n.until < now) delete state.notices[k]; else out.push({ level: n.level, text: n.text });
+    }
+    if (!state.link) {
+      out.push({ level: "info", text: "Not connected. Press Connect and pick the SG4 port. Or press Demo mode to try the page with no board." });
+      return out;
+    }
+    if (state.link.kind === "demo") {
+      out.push({ level: "info", text: "Demo mode. The data is made up. No board is used." });
+    }
+    if (st && st.fault === "exc_short") {
+      out.push({ level: "bad", text: "Excitation fault. The bridge voltage was too low, so the board switched it off. A gauge wire may touch another wire. Check the wiring. Then switch the excitation on again." });
+    }
+    if (st && (st.fault === "adc" || (st.adc && st.adc !== "ok"))) {
+      out.push({ level: "bad", text: "The measuring chip on the board does not answer (" + st.adc + "). Unplug the board. Plug it in again. Then press Connect." });
+    }
+    if (st && !st.exc && st.fault === "none") {
+      out.push({ level: "info", text: "The excitation is off. There is no bridge voltage, so there is no reading. Press the Excitation button." });
+    }
+    if (st && st.exc && state.haveData) {
+      // Look at the newest complete 100 ms only, so switch-on does not warn.
+      const e = excStats[(Math.floor(state.lastT / SUB_S) - 1 + NSUB + 1) % (NSUB + 1)];
+      if (e.id === Math.floor(state.lastT / SUB_S) - 1 && e.n > 0 && e.sum / e.n < (st.exc_sel === 0 ? 0.95 : 2.3)) {
+        out.push({ level: "warn", text: "The bridge voltage is low (" + (e.sum / e.n).toFixed(2) + " V). It should be near " + (st.exc_sel === 0 ? "1.2" : "2.5") + " V. Check the gauge wiring for a short." });
+      }
+    }
+    if (state.haveData && now - state.lastDataWall > 1500 && st && st.run) {
+      out.push({ level: "warn", text: "No data arrives from the board. Check the USB cable." });
+    }
+    // Channels near full scale.
+    if (state.haveData && st && st.exc) {
+      const id = Math.floor(state.lastT / SUB_S);
+      for (let c = 0; c < NCH; c++) {
+        if (!cfg.ch[c].on) continue;
+        if (lastSecond(stats[c], id).clip > 0) {
+          out.push({ level: "warn", text: cfg.ch[c].name + ": the input is out of range. The gauge may be open, not connected or wired to the wrong terminals. If the wiring is right, pick a lower gain." });
+        }
+      }
+    }
+    const fwLost = st ? (st.missed || 0) + (st.overrun || 0) + (st.crc || 0) + (st.usbdrop || 0) : 0;
+    const total = state.lost + decoder.badCrc;
+    if (total > 0 || fwLost > 0) {
+      out.push({
+        level: "warn", clear: true,
+        text: "Samples were lost: " + Math.max(total, fwLost) + ". The computer or the cable was too slow. The time column stays correct, but there are gaps. Try a lower sample rate or close other programs."
+      });
+    }
+    if (state.rateOverride > 0) {
+      out.push({ level: "info", text: "The board measured a sample rate of " + state.rateOverride.toFixed(3) + " per second. The page uses this value for the time axis." });
+    }
+    return out;
+  }
+
+  /* ---- Rendering of controls ---- */
+  function fmt(v, unit) {
+    if (!(v === v) || !isFinite(v)) return "–";
+    return unit === "mV/V" ? v.toFixed(4) : v.toFixed(1);
+  }
+  function updateRateText() {
+    const osr = state.osr || cfg.osr;
+    $("rateExact").textContent = "exact: " + currentRate(osr).toFixed(3) + " per second";
+  }
+
+  let lastMsgHtml = "";
+  function render() {
+    const up = !!state.link, st = state.status;
+    $("btnConnect").textContent = (up && state.link.kind === "serial") ? "Disconnect" : "Connect";
+    $("btnDemo").textContent = (up && state.link.kind === "demo") ? "Stop demo" : "Demo mode";
+    $("btnDemo").classList.toggle("on", up && state.link.kind === "demo");
+    $("linkState").textContent = !up ? "Not connected" :
+      (state.link.kind === "demo" ? "Demo mode" : "Connected" + (st && st.fw ? " (firmware " + st.fw + ")" : ""));
+    const excOn = !!(st && st.exc);
+    $("btnExc").textContent = "Excitation: " + (excOn ? "on" : "off");
+    $("btnExc").classList.toggle("primary", excOn);
+    if (st && (st.exc_sel === 0 || st.exc_sel === 1)) $("selExc").value = String(st.exc_sel);
+    for (const id of ["btnExc", "btnClear", "btnBoot"]) $(id).disabled = !up;
+    $("btnBoot").disabled = !up || state.link.kind !== "serial";
+    $("selRate").disabled = !up || !!state.rec || state.checkBusy;
+    $("selExc").disabled = !up || !!state.rec || state.checkBusy;
+    $("btnZeroAll").disabled = !up || state.checkBusy;
+    $("btnCheck").disabled = !up || state.checkBusy;
+    $("btnRecord").disabled = !up && !state.rec;
+    $("btnRecord").textContent = state.rec ? "Stop" : "Record";
+    $("btnRecord").classList.toggle("on", !!state.rec);
+    for (const b of document.querySelectorAll(".btnZero")) b.disabled = !up || state.checkBusy;
+    for (const b of document.querySelectorAll(".selGain")) b.disabled = state.checkBusy;
+
+    const msgs = buildMessages();
+    const html = msgs.map((m) => '<div class="msg ' + m.level + '">' + escapeHtml(m.text) +
+      (m.clear ? '<button data-clear="1">Clear</button>' : "") + "</div>").join("");
+    if (html !== lastMsgHtml) { $("messages").innerHTML = html; lastMsgHtml = html; }
+    if (st) {
+      $("counters").textContent = "Lost on the way: " + state.lost + ". Board counters: missed " + (st.missed || 0) +
+        ", overrun " + (st.overrun || 0) + ", CRC errors " + (st.crc || 0) + ", USB drops " + (st.usbdrop || 0) + ".";
+    }
+  }
+  const escapeHtml = (s) => s.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+
+  function logLine(line) {
+    const el = $("log");
+    el.textContent += line + "\n";
+    if (el.textContent.length > 20000) el.textContent = el.textContent.slice(-15000);
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function updateReadouts() {
+    const id = Math.floor(state.lastT / SUB_S);
+    const live = state.link && state.haveData;
+    for (let c = 0; c < NCH; c++) {
+      const s = live ? lastSecond(stats[c], id) : { n: 0 };
+      const unit = unitOf(c);
+      let mean = NaN, pp = NaN;
+      if (s.n > 0 && cfg.ch[c].on) {
+        mean = shown(c, s.sum / s.n);
+        pp = Math.abs(shown(c, s.max) - shown(c, s.min));
+      }
+      $("mean" + c).textContent = fmt(mean, unit);
+      $("pp" + c).textContent = fmt(pp, unit);
+      $("unit" + c).textContent = unit;
+    }
+    const e = live ? lastSecond(excStats, id) : { n: 0 };
+    const on = state.status && state.status.exc;
+    $("excVolt").textContent = (live && on && e.n > 0) ? (e.sum / e.n).toFixed(3) + " V" : "off";
+    if (state.rec) {
+      $("recInfo").textContent = "Recording. " + state.rec.rows.toLocaleString("en-US") + " rows, " +
+        (state.rec.rows / (state.rate || 1)).toFixed(1) + " s" + (state.rec.stream ? "" : " (kept in memory)");
+    }
+  }
+
+  /* ---- Channel table ---- */
+  function buildTable() {
+    const body = document.querySelector("#chTable tbody");
+    body.innerHTML = "";
+    for (let c = 0; c < NCH; c++) {
+      const ch = cfg.ch[c];
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        '<td><span class="swatch" style="background:' + COLORS[c] + '"></span></td>' +
+        '<td><input type="checkbox" id="on' + c + '"' + (ch.on ? " checked" : "") + ' aria-label="Channel on"></td>' +
+        '<td><input type="text" id="name' + c + '" maxlength="24"></td>' +
+        '<td><select id="type' + c + '">' + TYPES.map((t) => '<option value="' + t[0] + '">' + t[1] + "</option>").join("") + "</select></td>" +
+        '<td><input type="number" id="gf' + c + '" min="0.5" max="250" step="0.01"></td>' +
+        '<td><select id="ohms' + c + '"><option value="120">120</option><option value="350">350</option><option value="1000">1000</option></select></td>' +
+        '<td><select id="gain' + c + '" class="selGain">' + GAINS.map((g) => '<option value="' + g + '">' + g + "</option>").join("") + "</select></td>" +
+        '<td><button class="btnZero" id="zero' + c + '" disabled>Zero</button></td>' +
+        '<td class="num" id="mean' + c + '">–</td><td class="num" id="pp' + c + '">–</td><td id="unit' + c + '"></td>';
+      body.appendChild(tr);
+      $("name" + c).value = ch.name;
+      $("type" + c).value = ch.type;
+      $("gf" + c).value = ch.gf;
+      $("ohms" + c).value = String(ch.ohms);
+      $("gain" + c).value = String(ch.gain);
+
+      $("on" + c).addEventListener("change", (e) => { ch.on = e.target.checked; saveCfg(); });
+      $("name" + c).addEventListener("change", (e) => { ch.name = e.target.value.trim() || ("Channel " + (c + 1)); e.target.value = ch.name; saveCfg(); });
+      $("type" + c).addEventListener("change", (e) => {
+        ch.type = e.target.value; saveCfg(); clearPlot(c);
+        send("bridge " + (c + 1) + " " + bridgeWord(c));
+        // The zero point belongs to the old wiring. Start again from the raw value.
+        state.tare[c] = 0;
+        notice("zero" + c, cfg.ch[c].name + ": bridge type changed. Press Zero again with no load.", "info", 6000);
+      });
+      $("gf" + c).addEventListener("change", (e) => {
+        const v = parseFloat(e.target.value);
+        ch.gf = (v > 0 && isFinite(v)) ? v : 2.0; e.target.value = ch.gf; saveCfg(); clearPlot(c);
+      });
+      $("ohms" + c).addEventListener("change", (e) => { ch.ohms = parseInt(e.target.value, 10); saveCfg(); });
+      $("gain" + c).addEventListener("change", (e) => { ch.gain = parseInt(e.target.value, 10); saveCfg(); send("gain " + (c + 1) + " " + ch.gain); });
+      $("zero" + c).addEventListener("click", () => zero([c]));
+    }
+    $("selRate").value = String(cfg.osr);
+    $("selWindow").value = String(cfg.window);
+  }
+
+  /* ---- Zero (tare) ---- */
+  function zero(channels) {
+    if (!state.haveData || !(state.status && state.status.exc)) {
+      notice("zero", "Zero needs a reading. Switch the excitation on first.", "warn", 5000);
+      return;
+    }
+    const id = Math.floor(state.lastT / SUB_S);
+    let done = 0;
+    for (const c of channels) {
+      const s = lastSecond(stats[c], id);
+      if (s.n === 0) continue;
+      state.tare[c] = s.sum / s.n;       // mean bridge ratio over the last second
+      clearPlot(c);
+      done++;
+    }
+    if (done) notice("zero", "Zero set from the mean of the last second.", "ok", 3000);
+  }
+
+  /* ---- Wiring check (shunt calibration) ---- */
+  function collect(seconds, wantShunt) {
+    return new Promise((resolve, reject) => {
+      const settleN = Math.ceil(0.4 * state.rate);
+      const col = {
+        wantShunt, need: Math.max(8, Math.ceil(seconds * state.rate)), settleN, settle: settleN,
+        n: 0, sum: new Float64Array(NCH), clip: new Int32Array(NCH), done: null
+      };
+      const timer = setTimeout(() => { if (state.collector === col) state.collector = null; reject(new Error("timeout")); }, 8000);
+      col.done = () => { clearTimeout(timer); resolve({ mean: Array.from(col.sum, (v) => v / col.n), clip: Array.from(col.clip) }); };
+      state.collector = col;
+    });
+  }
+
+  async function checkWiring() {
+    const card = $("checkCard"), text = $("checkText"), table = $("checkTable");
+    card.hidden = false; table.hidden = true;
+    if (!state.haveData || !(state.status && state.status.exc)) {
+      text.textContent = "The check needs a reading. Switch the excitation on first.";
+      return;
+    }
+    const chans = [0, 1, 2, 3].filter((c) => cfg.ch[c].on);
+    if (!chans.length) { text.textContent = "No channel is on."; return; }
+    state.checkBusy = true; render();
+    let rows = null;
+    try {
+      text.textContent = "Step 1 of 3. Measuring with the test resistor off. Keep the part still.";
+      send("shunt off");
+      const off1 = await collect(1.0, false);
+      text.textContent = "Step 2 of 3. Measuring with the test resistor on. Keep the part still.";
+      send("shunt on");
+      const on = await collect(1.0, true);
+      text.textContent = "Step 3 of 3. Measuring with the test resistor off again.";
+      send("shunt off");
+      const off2 = await collect(1.0, false);
+      const off = { mean: off1.mean.map((v, c) => (v + off2.mean[c]) / 2), clip: off1.clip.map((v, c) => v + off2.clip[c]) };
+      rows = chans.map((c) => {
+        const expected = SG4.shuntStep(cfg.ch[c].ohms) * 1000;        // mV/V
+        const measured = (on.mean[c] - off.mean[c]) * 1000;
+        const diff = (measured - expected) / expected * 100;
+        // The two "off" readings must agree. If not, the strain changed during the check.
+        const moved = Math.abs(off2.mean[c] - off1.mean[c]) * 1000 > 0.05 * Math.abs(expected);
+        let verdict, ok = false;
+        if (off.clip[c] > 0 || on.clip[c] > 0) verdict = "Input out of range. The gauge may be open or not connected.";
+        else if (moved) verdict = "The reading moved during the check. Keep the part still and try again.";
+        else if (Math.abs(measured) < 0.1 * Math.abs(expected)) verdict = "No step. The gauge may not be connected to S+.";
+        else if (measured * expected < 0) verdict = "The step has the wrong sign. S+ and S- may be swapped.";
+        else if (Math.abs(diff) <= 5) { verdict = "Good."; ok = true; }
+        else verdict = "The step is wrong. Check the gauge ohms setting, the bridge type and the wiring.";
+        return { c, expected, measured, diff, verdict, ok, moved };
+      });
+    } catch (e) {
+      text.textContent = "The check did not finish. No steady data came from the board. Check the excitation and try again.";
+    } finally {
+      send("shunt off");                 // always leave the test resistor off
+      state.collector = null;
+      state.checkBusy = false; render();
+    }
+    if (rows) {
+      const body = table.querySelector("tbody");
+      body.innerHTML = rows.map((r) => "<tr><td>" + escapeHtml(cfg.ch[r.c].name) + "</td><td>" + r.expected.toFixed(4) +
+        "</td><td>" + r.measured.toFixed(4) + "</td><td>" + (r.diff >= 0 ? "+" : "") + r.diff.toFixed(1) + " %</td><td class=\"" +
+        (r.ok ? "verdict-ok" : "verdict-bad") + "\">" + escapeHtml(r.verdict) + "</td></tr>").join("");
+      table.hidden = false;
+      text.textContent = "Done. The test resistor is off again. The board put 100 kilohm across the lower bridge arm (S+ to EX-). " +
+        "The expected step comes from 100 kilohm and the gauge ohms. A difference within 5 % is good.";
+      window.sg4LastCheck = rows;
+    }
+  }
+
+  /* ---- Recording to CSV ---- */
+  const csvName = (s) => (/[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s);
+
+  async function startRecording() {
+    if (!state.haveData) { notice("rec", "There is no data yet. Wait for the plot to move. Then press Record.", "warn", 5000); return; }
+    const chans = [0, 1, 2, 3].filter((c) => cfg.ch[c].on);
+    if (!chans.length) { notice("rec", "No channel is on. Switch a channel on first.", "warn", 5000); return; }
+    const d = new Date(), z = (n) => String(n).padStart(2, "0");
+    const fileName = "sg4-log-" + d.getFullYear() + z(d.getMonth() + 1) + z(d.getDate()) + "-" + z(d.getHours()) + z(d.getMinutes()) + z(d.getSeconds()) + ".csv";
+    let stream = null;
+    if (window.showSaveFilePicker) {
+      // Write straight to the disk, so a long log does not fill the memory.
+      try {
+        const handle = await window.showSaveFilePicker({ suggestedName: fileName, types: [{ description: "CSV file", accept: { "text/csv": [".csv"] } }] });
+        stream = await handle.createWritable();
+      } catch (e) {
+        if (e && e.name === "AbortError") return;      // the user closed the dialog
+        stream = null;                                  // fall back to memory
+      }
+    }
+    let header = "time_s";
+    const digits = {};
+    for (const c of chans) {
+      const mvv = cfg.ch[c].type === "mvv";
+      digits[c] = mvv ? 6 : 2;
+      header += "," + csvName(cfg.ch[c].name + (mvv ? " (mV/V, zeroed)" : " (microstrain)")) + "," + csvName(cfg.ch[c].name + " raw (mV/V)");
+    }
+    header += ",excitation (V)\n";
+    const rec = { stream, fileName, channels: chans, digits, pending: [header], parts: [], bytes: 0, rows: 0, t0: null, chain: Promise.resolve(), failed: false };
+    rec.timer = setInterval(() => flushRecording(rec), 250);
+    state.rec = rec;
+    render();
+  }
+
+  function flushRecording(rec) {
+    if (!rec.pending.length) return;
+    const text = rec.pending.join("");
+    rec.pending = [];
+    rec.bytes += text.length;
+    if (rec.stream) {
+      rec.chain = rec.chain.then(() => rec.stream.write(text)).catch(() => {
+        if (!rec.failed) { rec.failed = true; notice("rec", "Writing the file failed. The disk may be full. Recording stopped.", "bad", 15000); stopRecording(); }
+      });
+    } else {
+      rec.parts.push(text);
+      if (rec.bytes > 300e6 && !rec.warned) {
+        rec.warned = true;
+        notice("recmem", "The log is large and it is kept in memory. Stop soon and save it.", "warn", 20000);
+      }
+    }
+  }
+
+  async function stopRecording() {
+    const rec = state.rec;
+    if (!rec) return;
+    state.rec = null;
+    clearInterval(rec.timer);
+    flushRecording(rec);
+    if (rec.stream) {
+      try { await rec.chain; await rec.stream.close(); } catch (e) { /* reported before */ }
+    } else {
+      const blob = new Blob(rec.parts, { type: "text/csv" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = rec.fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    $("recInfo").textContent = "Saved " + rec.rows.toLocaleString("en-US") + " rows to " + rec.fileName + ".";
+    render();
+  }
+
+  /* ---- Plot ---- */
+  const canvas = $("plot"), ctx = canvas.getContext("2d");
+  let frozenT = 0;
+
+  function niceStep(span, target) {
+    const raw = span / target, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+    return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
+  }
+  function niceRange(lo, hi, minSpan) {
+    if (!(lo <= hi)) { lo = -minSpan / 2; hi = minSpan / 2; }
+    if (hi - lo < minSpan) { const mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
+    const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+    const step = niceStep(hi - lo, 6);
+    return { lo: Math.floor(lo / step) * step, hi: Math.ceil(hi / step) * step, step };
+  }
+  const tickText = (v, step) => (step >= 1 ? v.toFixed(0) : v.toFixed(Math.min(4, Math.ceil(-Math.log10(step)))));
+
+  function drawPlot() {
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = canvas.clientWidth, cssH = canvas.clientHeight;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr); canvas.height = Math.round(cssH * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    ctx.font = "12px system-ui, sans-serif";
+
+    const anyMvv = cfg.ch.some((ch) => ch.on && ch.type === "mvv");
+    const anyStrain = cfg.ch.some((ch) => ch.on && ch.type !== "mvv");
+    const twoAxes = anyMvv && anyStrain;
+    const L = 64, R = twoAxes ? 64 : 14, T = 22, B = 28;
+    const W = cssW - L - R, H = cssH - T - B;
+    if (W < 50 || H < 50) return;
+
+    const span = cfg.window;
+    if (!state.paused) frozenT = state.lastT;
+    const tEnd = frozenT, tStart = tEnd - span;
+    const bStart = Math.floor(tStart / BUCKET_S), bEnd = Math.floor(tEnd / BUCKET_S);
+    const cols = Math.floor(W);
+    const perCol = (bEnd - bStart + 1) / cols;
+
+    // Reduce the history to one min/max pair per pixel column.
+    const lines = [];
+    const range = { strain: [Infinity, -Infinity], mvv: [Infinity, -Infinity] };
+    for (let c = 0; c < NCH; c++) {
+      if (!cfg.ch[c].on) continue;
+      const pl = plot[c], mn = new Float32Array(cols).fill(NaN), mx = new Float32Array(cols).fill(NaN);
+      const kind = cfg.ch[c].type === "mvv" ? "mvv" : "strain";
+      for (let b = Math.max(bStart, 0); b <= bEnd; b++) {
+        const bi = b & (NBUCKET - 1);
+        if (pl.stamp[bi] !== b) continue;
+        const x = Math.min(cols - 1, Math.floor((b - bStart) / perCol));
+        const lo = pl.min[bi], hi = pl.max[bi];
+        if (!(mn[x] <= lo)) mn[x] = lo;
+        if (!(mx[x] >= hi)) mx[x] = hi;
+        if (lo < range[kind][0]) range[kind][0] = lo;
+        if (hi > range[kind][1]) range[kind][1] = hi;
+      }
+      lines.push({ c, kind, mn, mx });
+    }
+    const axS = niceRange(range.strain[0], range.strain[1], 20);       // at least 20 microstrain
+    const axM = niceRange(range.mvv[0], range.mvv[1], 0.02);           // at least 0.02 mV/V
+    const leftAx = anyStrain || !anyMvv ? axS : axM;
+    const leftUnit = anyStrain || !anyMvv ? "µε" : "mV/V";
+    const axisOf = (kind) => (kind === "mvv" ? axM : axS);
+    const yOf = (ax, v) => T + H - (v - ax.lo) / (ax.hi - ax.lo) * H;
+
+    // Grid and labels.
+    ctx.strokeStyle = "#e5e7eb"; ctx.fillStyle = "#6b7280"; ctx.lineWidth = 1;
+    ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    for (let v = leftAx.lo; v <= leftAx.hi + leftAx.step * 0.001; v += leftAx.step) {
+      const y = Math.round(yOf(leftAx, v)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(L + W, y); ctx.stroke();
+      ctx.fillText(tickText(Math.abs(v) < leftAx.step * 1e-6 ? 0 : v, leftAx.step), L - 6, y);
+    }
+    if (twoAxes) {
+      ctx.textAlign = "left";
+      for (let v = axM.lo; v <= axM.hi + axM.step * 0.001; v += axM.step) {
+        ctx.fillText(tickText(Math.abs(v) < axM.step * 1e-6 ? 0 : v, axM.step), L + W + 6, yOf(axM, v));
+      }
+      ctx.fillText("mV/V", L + W + 6, T - 12);
+    }
+    ctx.textAlign = "left"; ctx.fillText(leftUnit, 8, T - 12);
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    const tStep = niceStep(span, 8);
+    for (let s = 0; s <= span + 1e-9; s += tStep) {
+      const x = Math.round(L + W - s / span * W) + 0.5;
+      ctx.beginPath(); ctx.moveTo(x, T); ctx.lineTo(x, T + H); ctx.stroke();
+      ctx.fillText(s === 0 ? "now" : "-" + (tStep < 1 ? s.toFixed(1) : s.toFixed(0)) + " s", x, T + H + 6);
+    }
+    ctx.strokeStyle = "#9ca3af"; ctx.strokeRect(L + 0.5, T + 0.5, W, H);
+
+    // Traces: a min-max band per pixel column, so short peaks stay visible.
+    ctx.save();
+    ctx.beginPath(); ctx.rect(L, T, W, H); ctx.clip();
+    ctx.lineWidth = 1.3; ctx.lineJoin = "round";
+    for (const ln of lines) {
+      const ax = axisOf(ln.kind);
+      ctx.strokeStyle = COLORS[ln.c];
+      ctx.beginPath();
+      let pen = false;
+      for (let x = 0; x < cols; x++) {
+        if (!(ln.mn[x] === ln.mn[x])) { pen = false; continue; }
+        const px = L + x + 0.5, y1 = yOf(ax, ln.mx[x]), y2 = yOf(ax, ln.mn[x]);
+        if (!pen) { ctx.moveTo(px, y1); pen = true; } else { ctx.lineTo(px, y1); }
+        if (y2 - y1 > 0.5) ctx.lineTo(px, y2);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Legend.
+    ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    let lx = L + 60;
+    for (const ln of lines) {
+      const label = cfg.ch[ln.c].name + " (" + unitOf(ln.c) + ")";
+      ctx.fillStyle = COLORS[ln.c]; ctx.fillRect(lx, T - 16, 12, 4);
+      ctx.fillStyle = "#374151"; ctx.fillText(label, lx + 16, T - 13);
+      lx += ctx.measureText(label).width + 34;
+    }
+    if (!lines.length || !state.haveData) {
+      ctx.fillStyle = "#9ca3af"; ctx.textAlign = "center";
+      ctx.fillText(state.link ? "Waiting for data." : "No data. Press Connect or Demo mode.", L + W / 2, T + H / 2);
+    }
+  }
+
+  /* ---- Buttons ---- */
+  $("btnConnect").addEventListener("click", async () => {
+    if (state.link && state.link.kind === "serial") { await linkDown(); return; }
+    if (state.link) await linkDown();
+    await connectSerial();
+  });
+  $("btnDemo").addEventListener("click", async () => {
+    if (state.link && state.link.kind === "demo") { await linkDown(); return; }
+    if (state.link) await linkDown();
+    startDemo();
+  });
+  $("btnExc").addEventListener("click", () => {
+    const on = !!(state.status && state.status.exc);
+    send(on ? "exc off" : "exc on");
+    if (on) send("shunt off");
+    send("status");
+  });
+  $("selExc").addEventListener("change", (e) => {
+    const v = parseInt(e.target.value, 10) ? 1 : 0;
+    send("exc_sel " + v);
+    send("status");
+  });
+  $("selRate").addEventListener("change", (e) => {
+    cfg.osr = parseInt(e.target.value, 10); saveCfg();
+    send("osr " + cfg.osr); send("status");
+  });
+  $("selWindow").addEventListener("change", (e) => { cfg.window = parseInt(e.target.value, 10); saveCfg(); });
+  $("btnPause").addEventListener("click", (e) => { state.paused = !state.paused; e.target.textContent = state.paused ? "Resume plot" : "Pause plot"; });
+  $("btnZeroAll").addEventListener("click", () => zero([0, 1, 2, 3].filter((c) => cfg.ch[c].on)));
+  $("btnCheck").addEventListener("click", checkWiring);
+  $("btnRecord").addEventListener("click", () => { if (state.rec) stopRecording(); else startRecording(); });
+  $("btnClear").addEventListener("click", clearCounters);
+  $("btnBoot").addEventListener("click", () => {
+    if (confirm("The board will restart as a USB drive named RPI-RP2. Use this only to load new firmware. Go on?")) {
+      send("boot");
+      setTimeout(() => linkDown("The board is now in firmware update mode. Copy the UF2 file to the RPI-RP2 drive."), 300);
+    }
+  });
+  $("messages").addEventListener("click", (e) => { if (e.target.dataset && e.target.dataset.clear) clearCounters(); });
+  function clearCounters() {
+    state.lost = 0; decoder.badCrc = 0;
+    if (state.status) { state.status.missed = 0; state.status.overrun = 0; state.status.crc = 0; state.status.usbdrop = 0; }
+    send("clear"); send("status");
+    render();
+  }
+  window.addEventListener("beforeunload", () => { if (state.link) state.link.write("stop\nshunt off\nexc off"); });
+
+  /* ---- Timers ---- */
+  buildTable();
+  updateRateText();
+  render();
+  setInterval(() => { if (state.link) send("status"); }, 1000);
+  setInterval(() => { updateReadouts(); render(); }, 250);
+  let lastDraw = 0;
+  function frame(ts) {
+    if (ts - lastDraw > 45) { lastDraw = ts; drawPlot(); }     // about 20 pictures per second
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  // Keep drawing when the tab is in the background too (slowly).
+  setInterval(() => { if (document.hidden) drawPlot(); }, 1000);
+
+  // For tests and for the curious.
+  window.sg4 = { state, cfg, decoder, demo: () => demoBoard, drawPlot, updateReadouts };
+})();
+</script>
+</body>
+</html>
